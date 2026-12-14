@@ -1,0 +1,529 @@
+# config/apac-x_Australia.yml - modelling settings only.
+# No credentials, no S3 paths, no container paths: the processing job passes them in.
+#   {input_dir}  -> the step's ProcessingInput folder   (driver.py --input-dir)
+#   {output_dir} -> the step's ProcessingOutput folder  (driver.py --output-dir; SageMaker uploads it to S3)
+#   {run_tag}    -> RUN_TAG env var of the job (one tag per pipeline run, added to output file names)
+# Redshift (data prep) is reached through the boto3 Data API with the job's IAM role; workgroup, database and
+# unload role/prefix are env vars of the job (REDSHIFT_WORKGROUP, REDSHIFT_DATABASE, REDSHIFT_UNLOAD_ROLE_ARN,
+# S3_UNLOAD_PATH).
+process_data_prep:
+    type: data_prep
+
+    module_class_name: job_framework.process.DataPrep
+    config:
+      sql_path: "raw_data/sql_files/Australia_model_prep.sql"
+
+      # Output: <output_file> with the run tag (train_<run_tag>.parquet) + an untagged copy for the trainer,
+      # written to {output_dir}; the processing job uploads them to S3.
+      output_file: "train.parquet"
+
+      # Filter: keep rows from this calendar year onwards
+      min_calendar_year: 2022
+      perform_eda: False
+      date_col: "Week_Start"                     # name of the date column in your data
+      sales_col: "transient_brn"
+      dim_col: "brand"
+      channels:                                  # list of media (spend) columns used by MMM
+        - "AdHoc-Display_Impressions"
+        - "AdHoc-Native_Impressions"
+        - "AdHoc-Social_Impressions"
+        - "AdHoc-YouTube_Impressions"
+        - "Amplify Marketing Program-Destination Ads_Impressions"
+        - "Amplify Marketing Program-Display_Impressions"
+        - "Amplify Marketing Program-Search_Impressions"
+        - "Amplify Marketing Program-Social_Impressions"
+        - "Destination Marketing-Display_Impressions"
+        - "Destination Marketing-Social_Impressions"
+        - "Hotel Openings-Hotel Openings_Impressions"
+        - "Performance_Marketing-Display_Impressions"
+        - "Performance_Marketing-Metasearch_Impressions"
+        - "Performance_Marketing-Search_Impressions"
+        - "Performance_Marketing-Social_Impressions"
+
+      controls:                                  # optional control columns (e.g., price, promo)
+        - "Consumer spending, real, US$ - Housing electricity, gas and other fuels"
+        - "comp_pi"
+        - "category_demand"
+        - "holiday_australia_day"
+        - "holiday_christmas"
+        - "holiday_new_year"
+        - "holiday_winter_school_holidays_start"
+        - "trend"                                # kept here so data prep still creates the column
+        - "ADR"
+        # - "event_AFL_Season"
+        # - "event_Australian_Open"
+        # - "event_NRL_Season"
+        # - "event_Ski_Season"
+
+process_training:
+    type: trainer
+    module_class_name: job_framework.process.Trainer
+    config:
+      # Data input: the data prep output, mounted by the processing job (or inject data_df in tests)
+      data_path: "{input_dir}/train.parquet"
+
+      # Column names / split
+      date_column: "Week_Start"                  # name of the date column in your data
+      train_test_split_date: "2026-06-28"        # ISO date string: rows <= this date -> train, else test
+      sales_col: "transient_brn"                 # target column name
+      dim_column: "brand"                        # Dimension column
+      channels:                                  # list of media (spend) columns used by MMM
+        - "AdHoc-Display_Impressions"
+        - "AdHoc-Native_Impressions"
+        - "AdHoc-Social_Impressions"
+        - "AdHoc-YouTube_Impressions"
+        - "Amplify Marketing Program-Destination Ads_Impressions"
+        - "Amplify Marketing Program-Display_Impressions"
+        - "Amplify Marketing Program-Search_Impressions"
+        - "Amplify Marketing Program-Social_Impressions"
+        - "Destination Marketing-Display_Impressions"
+        - "Destination Marketing-Social_Impressions"
+        - "Hotel Openings-Hotel Openings_Impressions"
+        - "Performance_Marketing-Display_Impressions"
+        - "Performance_Marketing-Metasearch_Impressions"
+        - "Performance_Marketing-Search_Impressions"
+        - "Performance_Marketing-Social_Impressions"
+
+      costs:                                     # list of media (spend) columns used by MMM
+        - "AdHoc-Display_Spend"
+        - "AdHoc-Native_Spend"
+        - "AdHoc-Social_Spend"
+        - "AdHoc-YouTube_Spend"
+        - "Amplify Marketing Program-Destination Ads_Spend"
+        - "Amplify Marketing Program-Display_Spend"
+        - "Amplify Marketing Program-Search_Spend"
+        - "Amplify Marketing Program-Social_Spend"
+        - "Destination Marketing-Display_Spend"
+        - "Destination Marketing-Social_Spend"
+        - "Hotel Openings-Hotel Openings_Spend"
+        - "Performance_Marketing-Display_Spend"
+        - "Performance_Marketing-Metasearch_Spend"
+        - "Performance_Marketing-Search_Spend"
+        - "Performance_Marketing-Social_Spend"
+
+      controls:                                  # optional control columns (e.g., price, promo)
+        - "Consumer spending, real, US$ - Housing electricity, gas and other fuels"
+        - "comp_pi"
+        - "category_demand"
+        - "holiday_australia_day"
+        - "holiday_christmas"
+        - "holiday_new_year"
+        - "holiday_winter_school_holidays_start"
+        - "ADR"
+        # "trend" removed: the trainer always adds a LinearTrend effect (it was counted twice)
+        # - "event_AFL_Season"
+        # - "event_Australian_Open"
+        # - "event_NRL_Season"
+        # - "event_Ski_Season"
+
+
+      # -------------------------------------------------------------------------------
+      # Control effects  (AUTO-MANAGED by the trainer; the expected signs live in sign_lookup below)
+      # iteration 0 = BASE run: no control effect is applied; the lookup columns enter as plain controls.
+      # After each fit the contributions are checked against the lookup; wrong-sign columns are added to
+      # positive/negative below and iteration is incremented.
+      # auto_iterate: true  -> ONE job keeps refitting (fit -> audit -> update this block -> refit) until every
+      #                        lookup column is aligned, nothing more can be fixed automatically (stalled), or
+      #                        max_iterations fits were run. Only the last fit is saved / uploaded.
+      # auto_iterate: false -> one fit per job; re-run the job to take the next step.
+      # To start a fresh base run: set iteration: 0, positive/negative: [] and converged: false
+      # -------------------------------------------------------------------------------
+      # sign_lookup = expected direction of each control's impact on the target. The trainer audits these columns
+      # after every fit; a column whose contribution has the wrong sign becomes a Positive/NegativeControlEffect.
+      # prefix = name of its model variables (<prefix>_beta, <prefix>_effect_contribution) - must be unique.
+      # Short form also works:  some_column: positive   (prefix derived from the name). sign: ignore = skip.
+      # (comments inside control_effects are dropped when the trainer rewrites the block - keep notes up here)
+      control_effects:
+        enabled: true
+        sign_lookup:
+          "ADR": {sign: negative, prefix: adr}
+          "category_demand": {sign: positive, prefix: cat_demand}
+          "comp_pi": {sign: negative, prefix: comp_pi}
+          "Consumer spending, real, US$ - Housing electricity, gas and other fuels": {sign: negative, prefix: consumer_spend_housing}
+          "rooms_available": {sign: positive, prefix: rooms_avail}
+        auto_update: true                    # false = audit only, never touch this file
+        auto_iterate: true                   # refit inside this job until aligned (see above)
+        max_iterations: 6                    # safety cap on fits per job (each fit = a full MCMC run)
+        treat_ambiguous_as_misaligned: true  # wrong-sign contribution with right-sign coefficient -> fix it too
+        yaml_path: "config/apac-x_Australia.yml"   # file to rewrite (path as seen by the running job)
+        yaml_step_key: "process_training"
+        iteration: 0
+        decision_basis: "contribution"       # contribution | coefficient
+        sigma: 0.04
+        auto_add_lookup_columns: true
+        positive: []
+        negative: []
+        converged: false
+        sync_targets:                        # keep the other steps consistent with the lists above
+          - {kind: positive_negative, path: [saturation_inputs, control_effects]}
+          - {kind: mu_effects, path: [process_report, config, mu_effects]}
+
+      # ------------------------------------------------------------------
+      # Contribution targets (template). share = % of the target: sum of y over the
+      # training window, all brands. Checked after every fit, in the same loop as
+      # control_effects. 'adjust' items that are out of range get their prior moved and
+      # the model is refit, until every item is in range (converged), nothing more can
+      # change (stalled), or max_iterations is reached.
+      #   channel name       -> its saturation beta sigma
+      #   intercept          -> intercept prior mu
+      #   effect column      -> that effect's sigma (rooms_available, or any column
+      #                         control_effects turned into an effect)
+      #   group marketing / base -> all channels together (set adjust on ONE of the two)
+      #   plain control, trend   -> check only (use action: report)
+      # Negative-sign controls have NEGATIVE shares, e.g. ADR {min: -8, max: 0}.
+      # ------------------------------------------------------------------
+      contribution_targets:
+        enabled: true
+        max_iterations: 6          # only used when control_effects is disabled
+        tolerance_pp: 0.0          # extra slack, in percentage points
+        damping: 0.7               # 1.0 = full proportional step; lower = gentler
+        max_step: 3.0              # cap on one iteration's change (x3 or /3)
+        fast_loop:                 # lighter sampler for loop fits; final model refit with sampler_config
+          draws: 500
+          tune: 500
+        groups:
+          base: {min: 90, max: 94, action: report}
+          marketing: {min: 6, max: 10, action: adjust}
+        items:                     # FILL IN your ranges - names must match the column / channel names exactly
+          intercept: {min: 60, max: 85, action: adjust}
+          rooms_available: {min: 2, max: 10, action: adjust}
+          category_demand: {min: 1, max: 8, action: report}
+          ADR: {min: -8, max: 0, action: report}
+          comp_pi: {min: -5, max: 0, action: report}
+          "Consumer spending, real, US$ - Housing electricity, gas and other fuels": {min: -5, max: 0, action: report}
+          "Performance_Marketing-Search_Impressions": {min: 1.5, max: 4, action: adjust}
+        state: {}                  # written by the trainer; set back to {} to start fresh
+
+      model_config:
+        saturation:                # name to look up in function_mapper
+          # This stores the raw values used to build the sigma matrix
+          type: "logistic"
+          entropy_prior_source: "config/apac-x_Australia_priors.json"
+          entropy_prior_ref: "default_mmm_prior_v2"
+          # Priors workflow (JSON above starts EMPTY):
+          #   1. base iteration : if <entropy_prior_ref> is empty/missing in the JSON, the trainer fills it with each
+          #                       channel's historical spend share (settings in spend_share_config below)
+          #   2. adjust         : edit "priors" -> <entropy_prior_ref> -> "channels" by hand and rerun
+          #                       (an existing, non-empty set is NEVER overwritten)
+          #   3. finalize       : when the control-effect iterations converge, the priors used are copied to
+          #                       "final_priors" in the JSON (with the multiplier vs the historical share)
+          # To go back to the base: delete the set from "priors" (or empty its "channels").
+          auto_populate_priors: true
+          finalize_priors: true
+          spend_share_config:
+            lookback_window: null  # weeks counted back from the last training week; null = whole training window
+            smoothing: null        # not used by the trainer
+            min_value: 0.001       # floor for channels with a tiny/zero share (sigma must be > 0)
+          priors:
+            lam:
+              dist: "Gamma"
+              dims: ["brand", "channel"]
+              mu:
+                dist: "LogNormal"
+                mu: 1.0986   # np.log(3)
+                sigma: 0.4054  # np.log(1.5)
+                dims: ["channel"]  # brand, channel
+              sigma:
+                dist: "LogNormal"
+                mu: 0  # np.log(1)
+                sigma: 0.4054  # np.log(1.5)
+                dims: ["channel"]
+        adstock:                   # name to look up in function_mapper
+          type: "geometric"
+          priors:
+            alpha:
+              dist: "Beta"
+              alpha: 2
+              beta: 3
+              dims: ["channel"]
+        lmax: 10
+        # yearly_seasonality: 4
+        time_varying_intercept: false
+        time_varying_media: false
+        # add any priors/weights expected by your _convert_dict_to_prior logic
+        # e.g. channel_priors:
+        #   channel_A_spend: {mu: 0.1, sigma: 0.05}
+        # New Priors Section
+
+        priors:
+          intercept:
+            dist: "Normal"
+            mu: 0.55
+            sigma: 0.05
+            dims: ["brand"]
+
+          gamma_control:
+            dist: "Normal"
+            mu: 0
+            sigma: 0.05
+            dims: ["control"]
+
+          likelihood:
+            dist: "TruncatedNormal"
+            lower: 0
+            dims: ["date", "brand"]    # the model's time coordinate is always "date"
+            sigma:
+              dist: "HalfNormal"
+              sigma:
+                dist: "HalfNormal"
+                sigma: 1.5
+
+
+      sampler_config:
+        draws: 2000
+        chains: 4
+        target_accept: 0.85
+        nuts_sampler: "nutpie"
+        progressbar: False
+
+      # Misc
+      random_seed: 42
+      load_model: false
+      model_input_path: ""                     # used when load_model: true
+      # Artifacts (model, plots, audits) go to the job's output folder; the processing job uploads it to S3
+      output_local_dir: "{output_dir}"
+
+      # Versioning: every file this step writes gets the run tag, e.g. model_20261211_175300.nc,
+      # control_effects_audit_iter0_20261211_175300.csv, run_manifest_20261211_175300.json.
+      run_tag: null                    # null = the job's RUN_TAG (or a timestamp); set your own to override, e.g. "v3_newpriors"
+      run_tag_timezone: "Asia/Kolkata" # timezone of the default timestamp
+      also_save_latest: true           # also keep untagged model.nc / X_*.parquet / y_*.parquet,
+                                       # because report / budget / saturation / adstock read those fixed names
+
+
+process_report:
+    type: report
+
+    module_class_name: job_framework.process.Report
+    config:
+      output_dir: "{output_dir}/"
+      model_path: "{input_dir}/model.nc"            # trainer output (untagged latest copy)
+      X_train: "{input_dir}/X_train.parquet"
+      X_test: "{input_dir}/X_test.parquet"
+      y_test: "{input_dir}/y_test.parquet"
+      date_col: 'Week_Start'
+      dim_column: "brand"                        # Dimension column
+      channels:                                  # list of media (spend) columns used by MMM
+        - "AdHoc-Display_Impressions"
+        - "AdHoc-Native_Impressions"
+        - "AdHoc-Social_Impressions"
+        - "AdHoc-YouTube_Impressions"
+        - "Amplify Marketing Program-Destination Ads_Impressions"
+        - "Amplify Marketing Program-Display_Impressions"
+        - "Amplify Marketing Program-Search_Impressions"
+        - "Amplify Marketing Program-Social_Impressions"
+        - "Destination Marketing-Display_Impressions"
+        - "Destination Marketing-Social_Impressions"
+        - "Hotel Openings-Hotel Openings_Impressions"
+        - "Performance_Marketing-Display_Impressions"
+        - "Performance_Marketing-Metasearch_Impressions"
+        - "Performance_Marketing-Search_Impressions"
+        - "Performance_Marketing-Social_Impressions"
+
+      costs:                                     # list of media (spend) columns used by MMM
+        - "AdHoc-Display_Spend"
+        - "AdHoc-Native_Spend"
+        - "AdHoc-Social_Spend"
+        - "AdHoc-YouTube_Spend"
+        - "Amplify Marketing Program-Destination Ads_Spend"
+        - "Amplify Marketing Program-Display_Spend"
+        - "Amplify Marketing Program-Search_Spend"
+        - "Amplify Marketing Program-Social_Spend"
+        - "Destination Marketing-Display_Spend"
+        - "Destination Marketing-Social_Spend"
+        - "Hotel Openings-Hotel Openings_Spend"
+        - "Performance_Marketing-Display_Spend"
+        - "Performance_Marketing-Metasearch_Spend"
+        - "Performance_Marketing-Search_Spend"
+        - "Performance_Marketing-Social_Spend"
+
+      controls:                                  # optional control columns (e.g., price, promo)
+        - "Consumer spending, real, US$ - Housing electricity, gas and other fuels"
+        - "comp_pi"
+        - "category_demand"
+        - "holiday_australia_day"
+        - "holiday_christmas"
+        - "holiday_new_year"
+        - "holiday_winter_school_holidays_start"
+        - "ADR"
+        - "rooms_available"
+        # "trend" removed: the linear trend is a mu-effect (see extra_base_channels)
+        # - "event_AFL_Season"
+        # - "event_Australian_Open"
+        # - "event_NRL_Season"
+        # - "event_Ski_Season"
+
+      impression_suffix: "_Impressions"
+      spend_suffix: "_Spend"
+      adr_column: "ADR"                          # bookings -> revenue for ROI; null to skip ROI tables
+      lmax: 10
+      random_seed: 53
+      time_varying_intercept: False
+      mu_effects: []                             # auto-synced from process_training.config.control_effects
+        # - {label: trend, prefix: trend}        # add to include the linear-trend effect
+      extra_base_channels: [trend]               # names treated as base (non-media)
+
+      roi_years: [2024, 2025, 2026]
+      adjustment_donor_channel: trend # OPTIONAL manual re-allocation from a donor channel
+      contribution_adjustments: {}  #  2026: {Performance_Marketing-Search: 0.25}
+
+
+process_budget_optimization:
+    type: budget_optimization
+
+    module_class_name: job_framework.process.BudgetOptimization
+    step_name: "Australia_MMM_Budget_Optimization"
+    config:
+      output_dir: "{output_dir}/"
+
+      # 1. Main Channel Optimization Strategy
+      main_channel_optimisation:
+        enable: True
+        input_model_path: "{input_dir}/model.nc"
+        scenarios: [3000000, 5000000]
+        percentage_change: [0.5] # +/- 50%
+        output_file_path: "{output_dir}/aggregated_scenarios_results_{run_tag}.csv"
+
+        # Optional: Specific channels to optimize
+        to_optimize_channels:
+            - "AdHoc-Display_Impressions"
+            - "AdHoc-Native_Impressions"
+            - "AdHoc-Social_Impressions"
+            - "AdHoc-YouTube_Impressions"
+            - "Amplify Marketing Program-Destination Ads_Impressions"
+            - "Amplify Marketing Program-Display_Impressions"
+            - "Amplify Marketing Program-Search_Impressions"
+            - "Amplify Marketing Program-Social_Impressions"
+            - "Destination Marketing-Display_Impressions"
+            - "Destination Marketing-Social_Impressions"
+            - "Hotel Openings-Hotel Openings_Impressions"
+            - "Performance_Marketing-Display_Impressions"
+            - "Performance_Marketing-Metasearch_Impressions"
+            - "Performance_Marketing-Search_Impressions"
+            - "Performance_Marketing-Social_Impressions"
+
+        ref_year: 2025
+        response_variable: "channel_contribution"
+        utility_function: "maximize_target_utility"
+
+      # 2. Fixed Target Optimization Strategy
+      fixed_target_optimisation:
+        enable: False
+        Parameters:
+          input_model_path: "{input_dir}/model.nc"
+          output_file_path: "{output_dir}/target_fixed_budget_scenarios_results_{run_tag}.csv"
+          campaign_period: 52
+          target_response: [21_260_621]
+
+          # [lower_bound, upper_bound] e.g. -50% to +50%
+          percentage_change:
+            - [0.5, 0.5]
+
+          utility_function: "minimize_budget_utility"
+          ref_year: 2025
+
+
+# ---------------------------------------------------------------------------
+# Saturation curves step
+# ---------------------------------------------------------------------------
+saturation_inputs:
+  # Trained model produced by the training step (.nc). S3 or local path.
+  model_path: "{input_dir}/model.nc"
+
+  # Raw modelling data. Needed only to rebuild the control effects
+  # (positive/negative controls) when the model is loaded.
+  raw_data_path: "{input_dir}/raw_df_main.csv"
+  raw_date_column: "Week_Start"
+
+  # Custom control effects used at training time (must match training step).
+  # Leave empty lists if the model has none.
+  control_effects:
+    positive: []        # columns in raw data used by PositiveControlEffect
+    negative: []        # columns in raw data used by NegativeControlEffect
+
+saturation_params:
+  analysis_year: 2025             # year used for the masked "current spend" curve
+  response_variable: "channel_contribution_original_scale"
+  original_scale_vars:            # created on the loaded model if missing
+    - "channel_contribution"
+    - "control_contribution"
+    - "intercept_contribution"
+    - "trend_effect_contribution"
+    - "y"
+
+  sweep:
+    min: 0.01
+    max: 6.0
+    n_points: 500
+    type: "multiplicative"
+
+  hdi_prob: 0.94
+  diminishing_returns_start: 2.0  # sweep multiple where grey zone starts in plot
+  target_label: "BRR"             # label used on axes / CSV column names
+  target_unit_divisor: 1000000    # axis formatting (1e6 -> "M")
+
+  # Total media curve (all channels summed, analysis_year only)
+  total_media_curve:
+    enabled: true
+
+  # Per-channel curves
+  channel_curves:
+    enabled: true
+    period: full                  # full | year  (full = whole training period)
+
+  # Optional: convert target responses into implied sweep/spend using the
+  # total media curve. Empty list = skip.
+  target_lookups: []
+  # target_lookups:
+  #   - 33938192
+  #   - 28101003
+
+saturation_outputs:
+  output_dir: "{output_dir}/saturationCurvesOutput_{run_tag}/"
+  save_plots: true
+  plot_dpi: 150
+  zip_output: true
+  # S3 upload is done by the processing job (ProcessingOutput); leave blank
+  s3_prefix: ""
+
+saturation_runtime:
+  random_seed: 42
+  log_level: INFO
+
+
+
+# ---------------------------------------------------------------------------
+# Adstock Adjustment Step
+# ---------------------------------------------------------------------------
+process_adstock_adjustment:
+  output_dir: "{output_dir}/adstock_adjustment/"
+  model_path: "{input_dir}/model.nc"
+
+  # Channel impressions: input_path omitted -> read from the 'fit_data' group inside the .nc (date column "date").
+  # To use a file instead: input_path: "{input_dir}/X_train.parquet" and date_col: "Week_Start".
+
+  date_col: "date"
+  dim_column: "brand"
+  impression_suffix: "_Impressions"
+
+  # Week-start dates (Sundays) that open a quarter. Each one creates a block
+  # "Pullback for <previous quarter> from <this quarter>".
+  quarter_start_dates:
+    - "2025-01-05"
+    - "2025-04-06"
+    - "2025-07-06"
+    - "2025-10-05"
+    - "2026-01-04"
+
+  reverse_max_lag: 8        # weeks after a quarter start whose carry-over is reversed
+  calc_lag: 10
+  l_max: 10                 # MUST equal model_config.lmax used in training
+  normalize: True           # GeometricAdstock default
+
+  market: "Australia"       # used in output file names
+  out_tag: "{run_tag}"      # same tag as the rest of the pipeline run
+
+  hdi_prob: 0.94
+  save_decay_plots: true
+  decay_curves_dir: "adstock_decay_curves_Australia"
+  run_checks: False         # true = run the notebook's validation tests, log PASS/FAIL, write adstock_checks_*.csv
